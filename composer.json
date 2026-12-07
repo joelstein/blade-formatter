@@ -5,14 +5,14 @@
     "license": "MIT",
     "type": "project",
     "require": {
-        "php": "^8.2",
+        "php": "^8.3",
         "ext-json": "*",
         "ext-mbstring": "*"
     },
     "require-dev": {
         "larastan/larastan": "^3.0",
-        "laravel-zero/framework": "^12.1",
-        "laravel-zero/phar-updater": "^1.4",
+        "laravel-zero/framework": "^13.1",
+        "laravel-zero/phar-updater": "^2.0",
         "laravel/pao": "^1.0",
         "laravel/pint": "^1.29",
         "mockery/mockery": "^1.6",

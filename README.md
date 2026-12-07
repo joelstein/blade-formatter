@@ -57,7 +57,7 @@ Class attribute order never affects CSS, so Tailwind sorting is normally safe ev
 
 ## Requirements
 
-- PHP 8.2+
+- PHP 8.3+
 - Node.js (for Tailwind class sorting)
 
 ## Installation
