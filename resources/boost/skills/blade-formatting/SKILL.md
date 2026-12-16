@@ -55,7 +55,8 @@ Create `blade-formatter.json` in the project root to customize behavior:
     "enable_pint": true,
     "enable_tailwind_sort": true,
     "enable_indentation": true,
-    "prettier_path": "node_modules/.bin/prettier"
+    "prettier_path": "node_modules/.bin/prettier",
+    "tailwind_stylesheet": "resources/css/app.css"
 }
 ```
 
@@ -69,6 +70,7 @@ Create `blade-formatter.json` in the project root to customize behavior:
 | `enable_tailwind_sort` | Enable Tailwind CSS class sorting via Prettier. |
 | `enable_indentation` | Enable Blade template auto-indentation. |
 | `prettier_path` | Path to the Prettier binary. |
+| `tailwind_stylesheet` | Tailwind v4 CSS entry point, so theme classes sort correctly. Defaults to `resources/css/app.css` when it imports Tailwind; `false` turns it off. |
 
 ### Step 4: Install VS Code Extension (Optional)
 

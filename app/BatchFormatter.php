@@ -24,6 +24,7 @@ class BatchFormatter
         private int $indentSize = 4,
         private ?string $pintConfigPath = null,
         private string $prettierPath = 'node_modules/.bin/prettier',
+        private ?string $tailwindStylesheet = null,
     ) {}
 
     /**
@@ -79,7 +80,7 @@ class BatchFormatter
             }
         }
 
-        $tailwindFormatter = new TailwindFormatter;
+        $tailwindFormatter = new TailwindFormatter($this->tailwindStylesheet);
         $allClassStrings = [];
         $fileClassStrings = [];
 

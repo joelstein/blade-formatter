@@ -2,12 +2,13 @@
 
 namespace Tests\Feature;
 
+use Illuminate\Foundation\Testing\Concerns\InteractsWithConsole;
 use LaravelZero\Framework\Testing\TestCase;
 use PHPUnit\Framework\Attributes\Test;
 
 class DefaultCommandTest extends TestCase
 {
-    use \Illuminate\Foundation\Testing\Concerns\InteractsWithConsole;
+    use InteractsWithConsole;
 
     private string $tempDir;
 
@@ -248,6 +249,48 @@ class DefaultCommandTest extends TestCase
         }
 
         $this->assertSame("<div>\n<p>Hello</p>\n</div>", file_get_contents($this->tempDir.'/test.blade.php'));
+    }
+
+    #[Test]
+    public function dirty_and_diff_include_paths_git_would_quote(): void
+    {
+        $this->initRepository();
+
+        $unformatted = "<div>\n<p>Hello</p>\n</div>";
+        $formatted = "<div>\n    <p>Hello</p>\n</div>";
+        $component = $this->tempDir.'/⚡counter.blade.php';
+        $renamed = $this->tempDir.'/new name.blade.php';
+
+        file_put_contents($component, 'old');
+        file_put_contents($this->tempDir.'/old name.blade.php', $unformatted);
+        $this->git('add -A');
+        $this->git('-c user.email=t@t -c user.name=T commit -m init');
+
+        $cwd = getcwd();
+        chdir($this->tempDir);
+
+        try {
+            foreach (['--dirty' => true, '--diff' => 'HEAD'] as $option => $value) {
+                file_put_contents($component, $unformatted);
+
+                $this->artisan('default', [$option => $value, '--config' => $this->configPath()])
+                    ->assertSuccessful();
+
+                $this->assertSame($formatted, file_get_contents($component), $option);
+            }
+
+            // The old path of a rename follows the new one as an entry of its own.
+            $this->git('mv "old name.blade.php" "new name.blade.php"');
+            file_put_contents($component, $unformatted);
+
+            $this->artisan('default', ['--dirty' => true, '--config' => $this->configPath()])
+                ->assertSuccessful();
+
+            $this->assertSame($formatted, file_get_contents($renamed));
+            $this->assertSame($formatted, file_get_contents($component));
+        } finally {
+            chdir($cwd);
+        }
     }
 
     #[Test]

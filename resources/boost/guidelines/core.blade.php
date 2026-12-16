@@ -37,7 +37,8 @@ Configure via `blade-formatter.json` in the project root. All settings are optio
     "enable_pint": true,
     "enable_tailwind_sort": true,
     "enable_indentation": true,
-    "prettier_path": "node_modules/.bin/prettier"
+    "prettier_path": "node_modules/.bin/prettier",
+    "tailwind_stylesheet": "resources/css/app.css"
 }
 </code-snippet>
 
@@ -57,5 +58,6 @@ Run `vendor/bin/blade-format --test` alongside Pint in CI pipelines. It returns 
 - Markdown mail templates are never indented, since Markdown renders an indented line as a code block. This covers any template using an `<x-mail::>` component, plus anything under `vendor/mail`. Pint and Tailwind sorting still run on them.
 - `exclude` patterns apply to every run mode, including `--diff`, `--dirty`, and paths named on the command line.
 - Tailwind class sorting requires Node.js and the `prettier` and `prettier-plugin-tailwindcss` npm packages.
+- Theme classes sort correctly because the Tailwind v4 stylesheet at `resources/css/app.css` is loaded automatically. Set `tailwind_stylesheet` for a different path, or to `false` to turn it off.
 - PHP formatting in `@php`/`@endphp` blocks and Livewire SFC sections uses the project's Pint configuration.
 @endverbatim

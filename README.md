@@ -110,11 +110,14 @@ Create a `blade-formatter.json` in your project root:
     "enable_pint": true,
     "enable_tailwind_sort": true,
     "enable_indentation": true,
-    "prettier_path": "node_modules/.bin/prettier"
+    "prettier_path": "node_modules/.bin/prettier",
+    "tailwind_stylesheet": "resources/css/app.css"
 }
 ```
 
 `exclude` takes a path substring or a delimited regex, matched relative to the working directory, and applies to every run mode — including `--diff`, `--dirty`, and paths named on the command line. `flux/icon`, `vendor/mail`, and `vendor/notifications` are always excluded.
+
+`tailwind_stylesheet` is the Tailwind v4 CSS entry point, which tells the sorter about the classes your theme defines. Without it, a class like `bg-brand` is unknown and goes to the front. `resources/css/app.css` is used automatically when it imports Tailwind; set this for a different path, or to `false` to sort without a stylesheet.
 
 ## VS Code Extension
 

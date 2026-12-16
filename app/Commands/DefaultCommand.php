@@ -3,11 +3,13 @@
 namespace BladeFormatter\Commands;
 
 use BladeFormatter\BatchFormatter;
+use BladeFormatter\Formatters\TailwindFormatter;
 use LaravelZero\Framework\Commands\Command;
 use Symfony\Component\Console\Terminal;
 use Symfony\Component\Finder\Finder;
 use Symfony\Component\Finder\Iterator\PathFilterIterator;
 use Symfony\Component\Finder\SplFileInfo;
+use Symfony\Component\Process\Process;
 
 use function Laravel\Prompts\info;
 use function Laravel\Prompts\warning;
@@ -63,6 +65,7 @@ class DefaultCommand extends Command
             indentSize: is_int($indentSize) ? $indentSize : 4,
             pintConfigPath: is_string($pintConfigPath) ? $pintConfigPath : null,
             prettierPath: is_string($prettierPath) ? $prettierPath : 'node_modules/.bin/prettier',
+            tailwindStylesheet: TailwindFormatter::resolveStylesheet($config['tailwind_stylesheet'] ?? null, (string) getcwd()),
         );
 
         $files = $this->resolveFiles($config);
@@ -395,23 +398,16 @@ class DefaultCommand extends Command
      */
     private function getChangedFiles(string $ref): array
     {
-        exec("git diff --name-only --diff-filter=ACMR {$ref} 2>/dev/null", $output, $exitCode);
+        $paths = $this->gitPaths(['diff', '--name-only', '--diff-filter=ACMR', '-z', $ref, '--']);
+        $root = $this->repositoryRoot();
 
-        if ($exitCode !== 0) {
+        if ($paths === null || $root === null) {
             $this->components->error("Failed to get changed files from git ref: {$ref}");
 
             return [];
         }
 
-        $cwd = (string) getcwd();
-        $files = [];
-        foreach ($output as $line) {
-            if ($line !== '' && str_ends_with($line, '.blade.php')) {
-                $files[] = $cwd.'/'.$line;
-            }
-        }
-
-        return $files;
+        return $this->existingBladeFiles($root, $paths);
     }
 
     /**
@@ -421,9 +417,9 @@ class DefaultCommand extends Command
      */
     private function getDirtyFiles(): array
     {
-        exec('git status --porcelain --untracked-files=all 2>/dev/null', $output, $exitCode);
+        $entries = $this->gitPaths(['status', '--porcelain', '--untracked-files=all', '-z']);
 
-        if ($exitCode !== 0) {
+        if ($entries === null) {
             $this->components->error('Failed to get uncommitted files from git.');
 
             return [];
@@ -437,34 +433,52 @@ class DefaultCommand extends Command
             return [];
         }
 
-        $files = [];
-        foreach ($output as $line) {
+        $paths = [];
+        for ($i = 0; $i < count($entries); $i++) {
             // Porcelain v1 format: two status characters, a space, then the path.
-            $path = substr($line, 3);
+            $paths[] = substr($entries[$i], 3);
 
-            // Renames and copies are reported as "old -> new"; only the new path exists.
-            $arrow = strpos($path, ' -> ');
-            if ($arrow !== false) {
-                $path = substr($path, $arrow + 4);
+            // Renames and copies are followed by an entry holding only the old path.
+            if (preg_match('/^(?:[RC]|.[RC])/', $entries[$i])) {
+                $i++;
             }
+        }
 
-            // Paths containing unusual characters are quoted and C-escaped.
-            if (str_starts_with($path, '"')) {
-                $unquoted = json_decode($path);
-                if (! is_string($unquoted)) {
-                    continue;
-                }
-                $path = $unquoted;
-            }
+        return $this->existingBladeFiles($root, $paths);
+    }
 
-            if (! str_ends_with($path, '.blade.php')) {
-                continue;
-            }
+    /**
+     * Run a git command that lists NUL-terminated entries.
+     *
+     * Git quotes and escapes any path with a character outside ASCII, which
+     * covers every `⚡` Livewire component. With `-z` paths are left as they are.
+     *
+     * @param  list<string>  $arguments
+     * @return list<string>|null Null if the command failed
+     */
+    private function gitPaths(array $arguments): ?array
+    {
+        $process = new Process(['git', ...$arguments]);
+        $process->run();
 
+        if (! $process->isSuccessful()) {
+            return null;
+        }
+
+        return array_values(array_filter(explode("\0", $process->getOutput()), fn (string $entry): bool => $entry !== ''));
+    }
+
+    /**
+     * @param  list<string>  $paths  Relative to the repository root, as git reports them
+     * @return list<string>
+     */
+    private function existingBladeFiles(string $root, array $paths): array
+    {
+        $files = [];
+        foreach ($paths as $path) {
             // Deleted and renamed-away paths no longer exist on disk.
-            $absolute = $root.'/'.$path;
-            if (is_file($absolute)) {
-                $files[] = $absolute;
+            if (str_ends_with($path, '.blade.php') && is_file($root.'/'.$path)) {
+                $files[] = $root.'/'.$path;
             }
         }
 

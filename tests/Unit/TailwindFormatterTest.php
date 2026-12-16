@@ -3,6 +3,7 @@
 namespace Tests\Unit;
 
 use BladeFormatter\Formatters\TailwindFormatter;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 
@@ -241,5 +242,129 @@ class TailwindFormatterTest extends TestCase
         $this->formatter->sortClassStringsBatch('node_modules/.bin/prettier', ['font-bold flex']);
 
         $this->assertSame($before, glob(sys_get_temp_dir().'/blade-fmt-tw-*') ?: []);
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function joinedClassesProvider(): array
+    {
+        return [
+            'expression inside a class name' => [
+                '<div class="p-4 flex text-{{ $color }}-500 mt-2 block"></div>',
+                '<div class="flex p-4 text-{{ $color }}-500 mt-2 block"></div>',
+            ],
+            'expression right before a class' => [
+                '<div class="p-4 {{ $prefix }}flex"></div>',
+                '<div class="p-4 {{ $prefix }}flex"></div>',
+            ],
+            'adjacent expressions' => [
+                '<div class="p-4 flex {{ $a }}{{ $b }} {{ $c }}"></div>',
+                '<div class="flex p-4 {{ $a }}{{ $b }} {{ $c }}"></div>',
+            ],
+            'concatenation after a space' => [
+                "<div @class(['p-4 flex '.\$extra])></div>",
+                "<div @class(['flex p-4 '.\$extra])></div>",
+            ],
+            'concatenation inside a class name' => [
+                "<div @class(['p-4 flex text-'.\$size])></div>",
+                "<div @class(['flex p-4 text-'.\$size])></div>",
+            ],
+            'concatenation before the string' => [
+                "<div {{ \$attributes->class([\$size.'-lg p-4 flex']) }}></div>",
+                "<div {{ \$attributes->class([\$size.'-lg flex p-4']) }}></div>",
+            ],
+            'concatenation around parentheses' => [
+                "<div @class(['text-'.(\$big ? 'lg p-4 flex' : 'sm')])></div>",
+                "<div @class(['text-'.(\$big ? 'lg flex p-4' : 'sm')])></div>",
+            ],
+            'concatenation in a bound attribute' => [
+                '<div :class="open ? \'p-4 flex \' + extra : \'\'"></div>',
+                '<div :class="open ? \'flex p-4 \' + extra : \'\'"></div>',
+            ],
+            'string cut short by an expression' => [
+                '<div :class="open ? \'p-4 flex{{ $big ? \' text-lg mt-2\' : \'\' }}\' : \'\'"></div>',
+                '<div :class="open ? \'p-4 flex{{ $big ? \' text-lg mt-2\' : \'\' }}\' : \'\'"></div>',
+            ],
+            'compared value' => [
+                "<div @class(['p-4 flex' => \$value === 'p-4 flex'])></div>",
+                "<div @class(['flex p-4' => \$value === 'p-4 flex'])></div>",
+            ],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('joinedClassesProvider')]
+    public function it_never_changes_what_a_class_joins_up_with(string $input, string $expected): void
+    {
+        $this->assertSame($expected, $this->formatter->format($input));
+    }
+
+    #[Test]
+    public function it_sorts_the_class_entry_of_attributes_merge_calls(): void
+    {
+        $input = "<div {{ \$attributes->merge(['type' => 'p-4 flex', 'class' => 'p-4 flex '.\$extra]) }}></div>";
+
+        $this->assertSame(
+            "<div {{ \$attributes->merge(['type' => 'p-4 flex', 'class' => 'flex p-4 '.\$extra]) }}></div>",
+            $this->formatter->format($input),
+        );
+    }
+
+    #[Test]
+    public function it_leaves_the_class_entry_of_other_merge_calls_alone(): void
+    {
+        $input = "{{ \$options->merge(['class' => 'p-4 flex']) }}";
+
+        $this->assertSame($input, $this->formatter->format($input));
+    }
+
+    #[Test]
+    public function it_still_sorts_the_rest_when_a_class_holds_a_double_quote(): void
+    {
+        $input = "<div @class(['p-4 before:content-[\"x\"] flex'])></div>\n<p class=\"p-4 flex\"></p>";
+
+        $this->assertSame(
+            "<div @class(['p-4 before:content-[\"x\"] flex'])></div>\n<p class=\"flex p-4\"></p>",
+            $this->formatter->format($input),
+        );
+    }
+
+    #[Test]
+    public function it_passes_the_stylesheet_to_prettier(): void
+    {
+        $this->assertContains(
+            '--tailwind-stylesheet=/project/app.css',
+            TailwindFormatter::buildPrettierCommand('prettier', 'a.html', '/project/app.css'),
+        );
+        $this->assertStringNotContainsString(
+            'stylesheet',
+            implode(' ', TailwindFormatter::buildPrettierCommand('prettier', 'a.html')),
+        );
+    }
+
+    #[Test]
+    public function it_finds_the_projects_stylesheet(): void
+    {
+        $dir = sys_get_temp_dir().'/blade-fmt-css-'.uniqid();
+        $default = $dir.'/resources/css/app.css';
+        mkdir(dirname($default), 0755, true);
+
+        try {
+            $this->assertNull(TailwindFormatter::resolveStylesheet(null, $dir));
+
+            // A Tailwind v3 stylesheet has no theme to load.
+            file_put_contents($default, '@tailwind base;');
+            $this->assertNull(TailwindFormatter::resolveStylesheet(null, $dir));
+
+            file_put_contents($default, "@import 'tailwindcss';");
+            $this->assertSame($default, TailwindFormatter::resolveStylesheet(null, $dir));
+            $this->assertNull(TailwindFormatter::resolveStylesheet(false, $dir));
+            $this->assertSame($dir.'/css/site.css', TailwindFormatter::resolveStylesheet('css/site.css', $dir));
+            $this->assertSame('/css/site.css', TailwindFormatter::resolveStylesheet('/css/site.css', $dir));
+        } finally {
+            unlink($default);
+            rmdir($dir.'/resources/css');
+            rmdir($dir.'/resources');
+            rmdir($dir);
+        }
     }
 }

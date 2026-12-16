@@ -23,6 +23,14 @@ class TailwindFormatter
     /** Pattern to match @class([...]) directives and $var->class([...]) method calls */
     private const CLASS_ARRAY_CALL_PATTERN = '/(?:@class|\$\w+->class)\(\[[\s\S]*?\]\)/';
 
+    /** Pattern to match $attributes->merge([...]) calls, whose 'class' entry holds classes */
+    private const MERGE_CALL_PATTERN = '/\$attributes\b[^;{}]*?->merge\(\[[\s\S]*?\]\)/';
+
+    /** Pattern to match :class="..." and x-bind:class="..." bindings */
+    private const BOUND_CLASS_PATTERN = '/(?<=:class="|x-bind:class=")[^"]*(?=")/';
+
+    private const STRING_PATTERN = '([\'"])((?:(?!\1).)*)\1';
+
     /**
      * Class strings written to each file handed to Prettier. Its HTML printer
      * slows down sharply as one document grows, so a large batch is spread
@@ -35,22 +43,49 @@ class TailwindFormatter
 
     private const MAX_PRETTIER_PROCESSES = 4;
 
+    /**
+     * @param  string|null  $stylesheet  Path to the Tailwind CSS entry point, so theme classes sort as utilities
+     */
+    public function __construct(private ?string $stylesheet = null) {}
+
+    /**
+     * The absolute path to a project's Tailwind CSS entry point.
+     *
+     * Without it, Tailwind doesn't know the classes a project's theme defines
+     * and sorts them all to the front. Laravel's default location is used when
+     * it holds a Tailwind v4 stylesheet; configuring `false` turns that off.
+     *
+     * @param  mixed  $configured  The `tailwind_stylesheet` setting
+     */
+    public static function resolveStylesheet(mixed $configured, string $directory): ?string
+    {
+        if ($configured === false) {
+            return null;
+        }
+
+        if (is_string($configured)) {
+            return str_starts_with($configured, '/') ? $configured : $directory.'/'.$configured;
+        }
+
+        $default = $directory.'/resources/css/app.css';
+
+        if (! is_file($default) || ! preg_match('/@import\s+(?:url\()?["\']tailwindcss["\'\/]/', (string) file_get_contents($default))) {
+            return null;
+        }
+
+        return $default;
+    }
+
     public function format(string $content, string $prettierPath = 'node_modules/.bin/prettier'): string
     {
-        // Step 1: Sort standard class="..." attributes
-        $result = $this->sortClassAttributes($prettierPath, $content);
+        $classStrings = $this->extractClassStrings($content);
+        $sorted = $this->sortClassStringsBatch($prettierPath, $classStrings);
 
-        // Step 2: Sort classes inside @class([...]) directives and $attributes->class([...]) method calls
-        $result = $this->sortClassArrayCalls($prettierPath, $result);
-
-        // Step 3: Sort classes inside :class="..." and x-bind:class="..." bindings
-        $result = $this->sortBoundClassAttributes($prettierPath, $result);
-
-        return $result;
+        return $sorted === null ? $content : $this->applySortedClasses($content, array_combine($classStrings, $sorted));
     }
 
     /**
-     * Extract all class strings from content (both class="" and @class([])).
+     * Extract every sortable run of classes from content.
      *
      * @return list<string>
      */
@@ -58,42 +93,17 @@ class TailwindFormatter
     {
         $classStrings = [];
 
-        // From class="..." attributes
-        preg_match_all('/(?<!:)\bclass="([^"]*)"/', $content, $matches, PREG_SET_ORDER);
-        foreach ($matches as $match) {
-            if (preg_match(self::BLADE_IN_CLASS_PATTERN, $match[1])) {
-                $parts = preg_split(self::BLADE_IN_CLASS_PATTERN, $match[1], -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$match[1]];
-                foreach ($parts as $i => $part) {
-                    if ($i % 2 === 0 && trim($part) !== '') {
-                        $classStrings[] = trim($part);
-                    }
-                }
-            } else {
-                $classStrings[] = $match[1];
+        $this->rewriteClasses($content, function (string $classes) use (&$classStrings): string {
+            // Sorting runs through a double-quoted HTML attribute, so a value
+            // holding a double quote can't make the round trip.
+            if (! str_contains($classes, '"')) {
+                $classStrings[] = $classes;
             }
-        }
 
-        // From @class([...]) directives and $attributes->class([...]) method calls
-        preg_match_all(self::CLASS_ARRAY_CALL_PATTERN, $content, $directiveMatches, PREG_SET_ORDER);
-        $classStringPattern = '/([\'"])((?:(?!\1).)*)\1(?:\s*=>)?/';
-        foreach ($directiveMatches as $match) {
-            preg_match_all($classStringPattern, $match[0], $stringMatches, PREG_SET_ORDER);
-            foreach ($stringMatches as $stringMatch) {
-                $classStrings[] = $stringMatch[2];
-            }
-        }
+            return $classes;
+        });
 
-        // From :class="..." and x-bind:class="..." bindings (only class values, not JS comparison values)
-        preg_match_all('/(?::class|x-bind:class)="([^"]*)"/', $content, $boundMatches, PREG_SET_ORDER);
-        $boundClassStringPattern = '/[?:{,]\s*([\'"])((?:(?!\1).)*)\1/';
-        foreach ($boundMatches as $match) {
-            preg_match_all($boundClassStringPattern, $match[1], $stringMatches, PREG_SET_ORDER);
-            foreach ($stringMatches as $stringMatch) {
-                $classStrings[] = $stringMatch[2];
-            }
-        }
-
-        return $classStrings;
+        return array_values(array_unique($classStrings));
     }
 
     /**
@@ -104,7 +114,7 @@ class TailwindFormatter
      */
     public function sortClassStringsBatch(string $prettierPath, array $classStrings): ?array
     {
-        return $this->sortClassStrings($prettierPath, $classStrings);
+        return $this->finishSort($this->startSort($prettierPath, $classStrings));
     }
 
     /**
@@ -114,257 +124,191 @@ class TailwindFormatter
      */
     public function applySortedClasses(string $content, array $sortMap): string
     {
-        // Replace in class="..." attributes
-        $content = preg_replace_callback('/(?<!:)\bclass="([^"]*)"/', function (array $match) use ($sortMap): string {
-            if (preg_match(self::BLADE_IN_CLASS_PATTERN, $match[1])) {
-                return $this->rebuildBladeClassAttribute($match[1], $sortMap);
-            }
-
-            $sorted = $sortMap[$match[1]] ?? null;
-
-            return $sorted !== null ? 'class="'.$sorted.'"' : $match[0];
-        }, $content) ?? $content;
-
-        // Replace in @class([...]) directives and $attributes->class([...]) method calls
-        $classStringPattern = '/([\'"])((?:(?!\1).)*)\1(?:\s*=>)?/';
-        $content = (string) preg_replace_callback(self::CLASS_ARRAY_CALL_PATTERN, function (array $block) use ($classStringPattern, $sortMap): string {
-            return (string) preg_replace_callback($classStringPattern, function (array $match) use ($sortMap): string {
-                $quote = $match[1];
-                $classValue = $match[2];
-                $sorted = $sortMap[$classValue] ?? null;
-
-                if ($sorted === null || $sorted === $classValue) {
-                    return $match[0];
-                }
-
-                return str_replace($quote.$classValue.$quote, $quote.$sorted.$quote, $match[0]);
-            }, $block[0]);
-        }, $content);
-
-        // Replace in :class="..." and x-bind:class="..." bindings
-        $boundClassStringPattern = '/([?:{,]\s*)([\'"])((?:(?!\2).)*)\2/';
-        $content = (string) preg_replace_callback('/(?::class|x-bind:class)="([^"]*)"/', function (array $block) use ($boundClassStringPattern, $sortMap): string {
-            return (string) preg_replace_callback($boundClassStringPattern, function (array $match) use ($sortMap): string {
-                $prefix = $match[1];
-                $quote = $match[2];
-                $classValue = $match[3];
-                $sorted = $sortMap[$classValue] ?? null;
-
-                if ($sorted === null || $sorted === $classValue) {
-                    return $match[0];
-                }
-
-                return $prefix.$quote.$sorted.$quote;
-            }, $block[0]);
-        }, $content);
-
-        return $content;
+        return $this->rewriteClasses($content, fn (string $classes): string => $sortMap[$classes] ?? $classes);
     }
 
     /**
-     * Sort classes in standard class="..." attributes.
-     */
-    private function sortClassAttributes(string $prettierPath, string $content): string
-    {
-        preg_match_all('/(?<!:)\bclass="([^"]*)"/', $content, $matches, PREG_SET_ORDER);
-
-        if (empty($matches)) {
-            return $content;
-        }
-
-        // Collect all class strings that need sorting, splitting Blade-containing values into segments
-        $allClassStrings = [];
-        /** @var array<int, int> Maps match index → allClassStrings index (plain classes) */
-        $plainIndices = [];
-        /** @var array<int, array{parts: list<string>, segmentIndices: array<int, int>}> Blade-containing classes */
-        $bladeEntries = [];
-
-        foreach ($matches as $j => $match) {
-            $classValue = $match[1];
-
-            if (preg_match(self::BLADE_IN_CLASS_PATTERN, $classValue)) {
-                $parts = preg_split(self::BLADE_IN_CLASS_PATTERN, $classValue, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$classValue];
-                $segmentIndices = [];
-                foreach ($parts as $i => $part) {
-                    if ($i % 2 === 0 && trim($part) !== '') {
-                        $segmentIndices[$i] = count($allClassStrings);
-                        $allClassStrings[] = trim($part);
-                    }
-                }
-                $bladeEntries[$j] = ['parts' => $parts, 'segmentIndices' => $segmentIndices];
-            } else {
-                $plainIndices[$j] = count($allClassStrings);
-                $allClassStrings[] = $classValue;
-            }
-        }
-
-        if ($allClassStrings === []) {
-            return $content;
-        }
-
-        $sortedValues = $this->sortClassStrings($prettierPath, $allClassStrings);
-
-        if ($sortedValues === null) {
-            return $content;
-        }
-
-        // Build replacement map
-        $replacements = [];
-        foreach ($matches as $j => $match) {
-            $original = $match[1];
-
-            if (isset($bladeEntries[$j])) {
-                $entry = $bladeEntries[$j];
-                $segments = [];
-                foreach ($entry['parts'] as $i => $part) {
-                    if ($i % 2 === 0) {
-                        $trimmed = trim($part);
-                        if ($trimmed !== '') {
-                            $segments[] = $sortedValues[$entry['segmentIndices'][$i]];
-                        }
-                    } else {
-                        $segments[] = $part;
-                    }
-                }
-                $sorted = implode(' ', $segments);
-                if ($sorted !== $original) {
-                    $replacements[$original] = $sorted;
-                }
-            } elseif (isset($plainIndices[$j])) {
-                $idx = $plainIndices[$j];
-                if ($allClassStrings[$idx] !== $sortedValues[$idx]) {
-                    $replacements[$original] = $sortedValues[$idx];
-                }
-            }
-        }
-
-        if ($replacements === []) {
-            return $content;
-        }
-
-        return preg_replace_callback('/(?<!:)\bclass="([^"]*)"/', function (array $match) use ($replacements): string {
-            $sorted = $replacements[$match[1]] ?? null;
-
-            return $sorted !== null ? 'class="'.$sorted.'"' : $match[0];
-        }, $content) ?? $content;
-    }
-
-    /**
-     * Sort classes within @class([...]) directives and $var->class([...]) method calls.
-     */
-    private function sortClassArrayCalls(string $prettierPath, string $content): string
-    {
-        preg_match_all(self::CLASS_ARRAY_CALL_PATTERN, $content, $matches, PREG_SET_ORDER);
-
-        if (empty($matches)) {
-            return $content;
-        }
-
-        $classStrings = [];
-        $classStringPattern = '/([\'"])((?:(?!\1).)*)\1(?:\s*=>)?/';
-
-        foreach ($matches as $match) {
-            preg_match_all($classStringPattern, $match[0], $stringMatches, PREG_SET_ORDER);
-
-            foreach ($stringMatches as $stringMatch) {
-                $classStrings[] = $stringMatch[2];
-            }
-        }
-
-        if (empty($classStrings)) {
-            return $content;
-        }
-
-        $sortedClasses = $this->sortClassStrings($prettierPath, $classStrings);
-
-        if ($sortedClasses === null) {
-            return $content;
-        }
-
-        $sortMap = [];
-        for ($i = 0; $i < count($classStrings); $i++) {
-            $sortMap[$classStrings[$i]] = $sortedClasses[$i];
-        }
-
-        return (string) preg_replace_callback(self::CLASS_ARRAY_CALL_PATTERN, function (array $block) use ($classStringPattern, $sortMap): string {
-            return (string) preg_replace_callback($classStringPattern, function (array $match) use ($sortMap): string {
-                $quote = $match[1];
-                $classValue = $match[2];
-                $sorted = $sortMap[$classValue] ?? null;
-
-                if ($sorted === null || $sorted === $classValue) {
-                    return $match[0];
-                }
-
-                return str_replace($quote.$classValue.$quote, $quote.$sorted.$quote, $match[0]);
-            }, $block[0]);
-        }, $content);
-    }
-
-    /**
-     * Sort classes within :class="..." and x-bind:class="..." bindings.
-     */
-    private function sortBoundClassAttributes(string $prettierPath, string $content): string
-    {
-        preg_match_all('/(?::class|x-bind:class)="([^"]*)"/', $content, $matches, PREG_SET_ORDER);
-
-        if (empty($matches)) {
-            return $content;
-        }
-
-        $classStrings = [];
-        $boundClassStringPattern = '/[?:{,]\s*([\'"])((?:(?!\1).)*)\1/';
-
-        foreach ($matches as $match) {
-            preg_match_all($boundClassStringPattern, $match[1], $stringMatches, PREG_SET_ORDER);
-
-            foreach ($stringMatches as $stringMatch) {
-                $classStrings[] = $stringMatch[2];
-            }
-        }
-
-        if (empty($classStrings)) {
-            return $content;
-        }
-
-        $sortedClasses = $this->sortClassStrings($prettierPath, $classStrings);
-
-        if ($sortedClasses === null) {
-            return $content;
-        }
-
-        $sortMap = [];
-        for ($i = 0; $i < count($classStrings); $i++) {
-            $sortMap[$classStrings[$i]] = $sortedClasses[$i];
-        }
-
-        $boundReplacePattern = '/([?:{,]\s*)([\'"])((?:(?!\2).)*)\2/';
-
-        return (string) preg_replace_callback('/(?::class|x-bind:class)="([^"]*)"/', function (array $block) use ($boundReplacePattern, $sortMap): string {
-            return (string) preg_replace_callback($boundReplacePattern, function (array $match) use ($sortMap): string {
-                $prefix = $match[1];
-                $quote = $match[2];
-                $classValue = $match[3];
-                $sorted = $sortMap[$classValue] ?? null;
-
-                if ($sorted === null || $sorted === $classValue) {
-                    return $match[0];
-                }
-
-                return $prefix.$quote.$sorted.$quote;
-            }, $block[0]);
-        }, $content);
-    }
-
-    /**
-     * Sort an array of class strings using Prettier with the Tailwind plugin.
+     * Pass every sortable run of classes in the content through a callback.
+     * Extracting and applying both go through here, so they always agree on
+     * what counts as a run.
      *
-     * @param  list<string>  $classStrings
-     * @return list<string>|null Sorted class strings, or null on failure
+     * @param  \Closure(string $classes): string  $sort
      */
-    private function sortClassStrings(string $prettierPath, array $classStrings): ?array
+    private function rewriteClasses(string $content, \Closure $sort): string
     {
-        return $this->finishSort($this->startSort($prettierPath, $classStrings));
+        // class="..." attributes
+        $content = preg_replace_callback(
+            '/(?<!:)\bclass="([^"]*)"/',
+            fn (array $match): string => 'class="'.$this->rewriteClassAttribute($match[1], $sort).'"',
+            $content,
+        ) ?? $content;
+
+        // @class([...]) directives and $attributes->class([...]) method calls
+        $content = preg_replace_callback(
+            self::CLASS_ARRAY_CALL_PATTERN,
+            fn (array $match): string => $this->rewriteStrings($match[0], '/'.self::STRING_PATTERN.'/', $sort),
+            $content,
+        ) ?? $content;
+
+        // The 'class' entry of $attributes->merge([...]) method calls
+        $content = preg_replace_callback(
+            self::MERGE_CALL_PATTERN,
+            fn (array $match): string => $this->rewriteStrings($match[0], '/(?:\'class\'|"class")\s*=>\s*\K'.self::STRING_PATTERN.'/', $sort),
+            $content,
+        ) ?? $content;
+
+        // :class="..." and x-bind:class="..." bindings (only class values, not JS comparison values)
+        return preg_replace_callback(
+            self::BOUND_CLASS_PATTERN,
+            fn (array $match): string => $this->rewriteStrings($match[0], '/[?:{,]\s*\K'.self::STRING_PATTERN.'/', $sort),
+            $content,
+        ) ?? $content;
+    }
+
+    /**
+     * Rewrite the value of a class="..." attribute, sorting only the runs of
+     * plain classes between Blade directives and expressions.
+     *
+     * @param  \Closure(string $classes): string  $sort
+     */
+    private function rewriteClassAttribute(string $value, \Closure $sort): string
+    {
+        $parts = preg_split(self::BLADE_IN_CLASS_PATTERN, $value, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$value];
+
+        if (count($parts) === 1) {
+            return $sort($value);
+        }
+
+        $last = count($parts) - 1;
+
+        foreach ($parts as $i => $part) {
+            if ($i % 2 === 0) {
+                $parts[$i] = $this->rewriteRun($part, $i > 0, $i < $last, $sort);
+            }
+        }
+
+        return implode('', $parts);
+    }
+
+    /**
+     * Rewrite the class strings a pattern finds in a PHP or JavaScript expression.
+     *
+     * @param  \Closure(string $classes): string  $sort
+     */
+    private function rewriteStrings(string $code, string $pattern, \Closure $sort): string
+    {
+        // Blank out string contents so punctuation inside them isn't read as code
+        $masked = (string) preg_replace_callback(
+            '/'.self::STRING_PATTERN.'/',
+            fn (array $match): string => str_repeat('_', strlen($match[0])),
+            $code,
+        );
+
+        preg_match_all($pattern, $code, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+
+        // Replace back to front so earlier offsets stay valid
+        foreach (array_reverse($matches) as $match) {
+            [$string, $offset] = $match[0];
+            $classes = $match[2][0];
+            $before = substr($masked, 0, $offset);
+            $after = substr($masked, $offset + strlen($string));
+
+            // A string being compared is a value, not a list of classes
+            if (trim($classes) === '' || preg_match('/[=!]=\s*$/', $before) || preg_match('/^\s*[=!]=/', $after)) {
+                continue;
+            }
+
+            $joinedBefore = $this->isConcatenated(strrev($before), '([{', ')]}');
+            $joinedAfter = $this->isConcatenated($after, ')]}', '([{');
+            $quote = $match[1][0];
+
+            $code = substr_replace(
+                $code,
+                $quote.$this->rewriteRun($classes, $joinedBefore, $joinedAfter, $sort).$quote,
+                $offset,
+                strlen($string),
+            );
+        }
+
+        return $code;
+    }
+
+    /**
+     * Whether a string is concatenated with what surrounds it, either directly
+     * or through the parentheses it sits in, as in `'text-'.($big ? 'lg' : 'sm')`.
+     *
+     * @param  string  $code  The code reading away from the string
+     * @param  string  $outward  Brackets that leave the enclosing group in that direction
+     * @param  string  $inward  Brackets that enter a nested group in that direction
+     */
+    private function isConcatenated(string $code, string $outward, string $inward): bool
+    {
+        if (preg_match('/^\s*[.+]/', $code)) {
+            return true;
+        }
+
+        $depth = 0;
+
+        for ($i = 0, $length = strlen($code); $i < $length; $i++) {
+            if (str_contains($inward, $code[$i])) {
+                $depth++;
+            } elseif (str_contains($outward, $code[$i])) {
+                if ($depth > 0) {
+                    $depth--;
+                } elseif ($code[$i] !== '(' && $code[$i] !== ')') {
+                    return false;
+                } elseif (preg_match('/^\s*[.+]/', substr($code, $i + 1))) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Sort one run of classes, taking care not to change what it joins up with.
+     *
+     * Where something else is output right against the run, as in
+     * `text-{{ $color }}-500`, the class touching it is only part of a name. It
+     * stays put, and so does any space that keeps the two apart.
+     *
+     * @param  \Closure(string $classes): string  $sort
+     */
+    private function rewriteRun(string $run, bool $joinedBefore, bool $joinedAfter, \Closure $sort): string
+    {
+        // Part of a Blade expression whose own quotes cut the string short
+        if (preg_match('/\{\{|\}\}|\{!!|!!\}/', $run)) {
+            return $run;
+        }
+
+        $classes = preg_split('/\s+/', $run, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+
+        if ($classes === []) {
+            return $run !== '' && $joinedBefore && $joinedAfter ? ' ' : '';
+        }
+
+        $prefix = '';
+        $suffix = '';
+
+        if ($joinedBefore) {
+            if (ctype_space($run[0])) {
+                $prefix = ' ';
+            } else {
+                $prefix = array_shift($classes).($classes === [] ? '' : ' ');
+            }
+        }
+
+        if ($joinedAfter) {
+            if (ctype_space($run[-1])) {
+                $suffix = ' ';
+            } elseif ($classes !== []) {
+                $suffix = array_pop($classes);
+                $suffix = ($classes === [] ? '' : ' ').$suffix;
+            }
+        }
+
+        return $prefix.($classes === [] ? '' : $sort(implode(' ', $classes))).$suffix;
     }
 
     /**
@@ -406,7 +350,7 @@ class TailwindFormatter
             $paths = array_column($files, 'path');
 
             foreach (array_chunk($paths, max(1, (int) ceil(count($paths) / $processCount))) as $group) {
-                $process = new Process(self::buildPrettierCommand($prettierPath, $group));
+                $process = new Process(self::buildPrettierCommand($prettierPath, $group, $this->stylesheet));
                 $process->setTimeout(30);
                 $process->start();
                 $processes[] = $process;
@@ -475,38 +419,18 @@ class TailwindFormatter
     }
 
     /**
-     * Rebuild a class attribute that contains Blade directives, sorting only the class segments.
-     *
-     * @param  array<string, string>  $sortMap
-     */
-    private function rebuildBladeClassAttribute(string $classValue, array $sortMap): string
-    {
-        $parts = preg_split(self::BLADE_IN_CLASS_PATTERN, $classValue, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$classValue];
-        $segments = [];
-
-        foreach ($parts as $i => $part) {
-            if ($i % 2 === 0) {
-                $trimmed = trim($part);
-                if ($trimmed !== '') {
-                    $segments[] = $sortMap[$trimmed] ?? $trimmed;
-                }
-            } else {
-                $segments[] = $part;
-            }
-        }
-
-        return 'class="'.implode(' ', $segments).'"';
-    }
-
-    /**
      * Build the Prettier command array.
      *
      * @param  string|list<string>  $filePaths
      * @return list<string>
      */
-    public static function buildPrettierCommand(string $prettierPath, string|array $filePaths): array
+    public static function buildPrettierCommand(string $prettierPath, string|array $filePaths, ?string $stylesheet = null): array
     {
         $commonArgs = [...(array) $filePaths, '--write', '--plugin', 'prettier-plugin-tailwindcss', '--print-width', '9999'];
+
+        if ($stylesheet !== null) {
+            $commonArgs[] = '--tailwind-stylesheet='.$stylesheet;
+        }
 
         if ($prettierPath !== 'npx') {
             return [$prettierPath, ...$commonArgs];

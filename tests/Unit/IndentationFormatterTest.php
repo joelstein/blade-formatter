@@ -3,6 +3,7 @@
 namespace Tests\Unit;
 
 use BladeFormatter\Formatters\IndentationFormatter;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 
@@ -1326,5 +1327,141 @@ BLADE;
         $expected = "<div id=\"a\" data-one='1' data-two=\"it's\" title='say \"hi\"' hidden>\n    <p>Hello</p>\n</div>";
 
         $this->assertSame($expected, $this->indent($input));
+    }
+
+    /** @return array<string, array{string}> Templates that are already correctly indented */
+    public static function alreadyIndentedProvider(): array
+    {
+        return [
+            'closing tag at the end of a text line' => [<<<'BLADE'
+            <div>
+                <p>First words,
+                    last words.</p>
+                <p>Next</p>
+            </div>
+            BLADE],
+            'several closing tags on one line' => [<<<'BLADE'
+            <section>
+                <div>
+                    <p>
+                        Text
+                    </p></div>
+                <p>Next</p>
+            </section>
+            BLADE],
+            'tags inside a quoted attribute' => [<<<'BLADE'
+            <div>
+                <x-panel :heading="'Some <em>marked</em> text'">
+                    <p>Body</p>
+                </x-panel>
+                <p>Next</p>
+            </div>
+            BLADE],
+            'inline tag with text closed on a later line' => [<<<'BLADE'
+            <div>
+                <a href="#">Some text
+                </a>
+                <p>Next</p>
+            </div>
+            BLADE],
+            'nested inline tags in wrapped text' => [<<<'BLADE'
+            <p>
+                <strong><em>Some</em> words that
+                wrap</strong>, and more
+                text.
+            </p>
+            BLADE],
+            'element text starting with an equals sign' => [<<<'BLADE'
+            <p>
+                Type
+                <kbd>=SUM(A1, "")</kbd>
+            </p>
+            BLADE],
+            'shortened component closing tag' => [<<<'BLADE'
+            <div>
+                <x-icon.check class="a"></x-icon>
+                <x-icon.check
+                    class="a"
+                ></x-icon>
+                <x-slot:title>Title</x-slot>
+                <p>Next</p>
+            </div>
+            BLADE],
+            'array in directive arguments' => [<<<'BLADE'
+            <ul>
+                @foreach ([
+                    ['a', 'b'],
+                    [
+                        'c',
+                        'd',
+                    ],
+                ] as [$x, $y])
+                    <li>{{ $x }}</li>
+                @endforeach
+                @if (in_array($x, [
+                    'a',
+                ]))
+                    <li>Yes</li>
+                @elseif (in_array($x, [
+                    'b',
+                ]))
+                    <li>No</li>
+                @endif
+            </ul>
+            BLADE],
+            'chained blocks in x-data' => [<<<'BLADE'
+            <div
+                x-data="{
+                    async save() {
+                        try {
+                            await go();
+                        } catch (e) {
+                            warn();
+                        } finally {
+                            done();
+                        }
+                    },
+                }"
+            >
+                <p>Next</p>
+            </div>
+            BLADE],
+            'call arguments in an attribute' => [<<<'BLADE'
+            <button
+                x-on:click="
+                    locate(
+                        (position) => go(position),
+                        () => {
+                            fail();
+                        },
+                    );
+                    done();
+                "
+            >Go</button>
+            <p>Next</p>
+            BLADE],
+            'unbalanced paren in an attribute' => [<<<'BLADE'
+            <button
+                x-on:click="
+                    // an aside (
+                        go();
+                "
+                type="button"
+            >
+                Go
+            </button>
+            <p>Next</p>
+            BLADE],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('alreadyIndentedProvider')]
+    public function it_leaves_correct_indentation_alone(string $template): void
+    {
+        $this->assertSame($template, $this->indent($template));
+
+        // And arrives at the same result with no indentation to go on
+        $this->assertSame($template, $this->indent((string) preg_replace('/^ +/m', '', $template)));
     }
 }

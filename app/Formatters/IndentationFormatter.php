@@ -20,6 +20,9 @@ class IndentationFormatter
         'span', 'strong', 'sub', 'sup', 'time', 'u', 'var',
     ];
 
+    /** Stands in for the name of a dynamic tag like <{{ $tag }}> */
+    private const DYNAMIC_TAG = 'blade-dynamic-tag';
+
     /** Blade directives that open a block */
     private const OPENING_DIRECTIVES = [
         '@if', '@foreach', '@for', '@while', '@switch',
@@ -103,6 +106,17 @@ class IndentationFormatter
         $forgottenClosingTags = [];
         /** @var list<string> Stack of currently open HTML tag names for tracking crossed nesting */
         $htmlTagStack = [];
+        // Open tags that added no level, and how deep in the tag stack each one sits
+        /** @var list<array{name: string, depth: int}> */
+        $inlineTags = [];
+        // Cancels the level a directive opens while its own multi-line array is still
+        // being written, which the array's bracket already indents
+        $directiveArrayOffset = 0;
+        $directiveArrayBraceDepth = 0;
+        // Parens left open at the end of a line inside a tag, each as the paren depth it opened
+        /** @var list<int> */
+        $openParens = [];
+        $parenDepth = 0;
         $preserveBlock = null;
         $indentPreserveBlock = null;
         $indentPreserveLevel = 0;
@@ -229,6 +243,18 @@ class IndentationFormatter
                 $openBraces = $this->countChar($tagLine, '{') + $this->countChar($tagLine, '[');
                 $closeBraces = $this->countChar($tagLine, '}') + $this->countChar($tagLine, ']');
 
+                // A paren left open at the end of a line nests like a brace, and is
+                // closed by the line that brings the paren depth back below it.
+                $parenDepth += $this->countChar($tagLine, '(') - $this->countChar($tagLine, ')');
+                while ($openParens !== [] && $parenDepth < end($openParens)) {
+                    array_pop($openParens);
+                    $closeBraces++;
+                }
+                if (str_ends_with($trimmed, '(') && ! preg_match('/^@\w+\s*\($/', $trimmed)) {
+                    $openParens[] = $parenDepth;
+                    $openBraces++;
+                }
+
                 $priorTagBraceOffset = $tagBraceOffset;
                 if ($closeBraces > $openBraces) {
                     $braceDepth = max(0, $braceDepth - ($closeBraces - $openBraces));
@@ -240,7 +266,11 @@ class IndentationFormatter
                 // Handle multiline attribute values (e.g. x-on:click="...\n...\n")
                 if ($inMultiLineAttrValue) {
                     if ($trimmed === '"' || $trimmed === "'") {
-                        // Closing quote — same indent as the attribute that opened it
+                        // Closing quote — same indent as the attribute that opened it.
+                        // A paren still open here was only text, so it nests nothing.
+                        $braceDepth = max(0, $braceDepth - count($openParens));
+                        $openParens = [];
+                        $parenDepth = 0;
                         $result[] = str_repeat($indent, $level + 1 + $braceDepth + $directiveDepth + $tagBraceOffset).$trimmed;
                         $inMultiLineAttrValue = false;
                     } else {
@@ -248,7 +278,8 @@ class IndentationFormatter
                         // need a leading-close adjustment since the pre-check only handles
                         // the case where closes > opens
                         $leadingClose = $braceDepth > 0
-                            && (bool) preg_match('/^[}\]]/', $trimmed)
+                            && (bool) preg_match('/^[}\])]/', $trimmed)
+                            && $closeBraces > 0
                             && $openBraces >= $closeBraces ? 1 : 0;
                         if ($leadingClose) {
                             $braceDepth--;
@@ -274,6 +305,13 @@ class IndentationFormatter
 
                     continue;
                 }
+
+                // Lines like "} else {" close a level before they are written
+                $leadingClose = $braceDepth > 0
+                    && (bool) preg_match('/^[}\])]/', $trimmed)
+                    && $closeBraces > 0
+                    && $openBraces >= $closeBraces ? 1 : 0;
+                $braceDepth -= $leadingClose;
 
                 // Detect Blade directives inside multi-line tags (e.g. @if/@endif for conditional attributes)
                 $isDirectiveLine = (bool) preg_match('/^@(\w+)/', $trimmed, $tagDirectiveMatch);
@@ -319,8 +357,8 @@ class IndentationFormatter
                     $inMultiLineAttrValue = true;
                 }
 
-                if ($openBraces > $closeBraces) {
-                    $braceDepth += $openBraces - $closeBraces;
+                if ($openBraces + $leadingClose > $closeBraces) {
+                    $braceDepth += $openBraces + $leadingClose - $closeBraces;
                 }
 
                 $closesTag = ! $braceDepth && (str_ends_with($trimmed, '>') || str_ends_with($trimmed, '/>'));
@@ -331,18 +369,20 @@ class IndentationFormatter
                     $directiveDepth = 0;
                     $tagBraceOffset = 0;
                     $inMultiLineAttrValue = false;
+                    $openParens = [];
+                    $parenDepth = 0;
 
                     if (! $multiLineTagIsSelfClosing && ! $multiLineTagIsVoid) {
                         $level++;
-                        if ($multiLineTagName !== '') {
-                            $htmlTagStack[] = $multiLineTagName;
-                        }
+                        $htmlTagStack[] = $multiLineTagName;
                     }
 
                     // Account for closing tags on the same line as the tag close
-                    preg_match_all('/<\/(?:[\w:.-]+|\{\{.*?\}\})\s*>/', $trimmed, $inlineCloseMatches);
-                    foreach ($inlineCloseMatches[0] as $_match) {
-                        $level = max(0, $level - 1);
+                    foreach ($this->unmatchedTags($trimmed)['closes'] as $tagName) {
+                        if ($htmlTagStack !== [] && self::closesTag($tagName, end($htmlTagStack))) {
+                            array_pop($htmlTagStack);
+                            $level = max(0, $level - 1);
+                        }
                     }
                 }
 
@@ -429,13 +469,18 @@ class IndentationFormatter
 
             // Consume forgotten closing tags from crossed HTML/Blade nesting
             // (HTML tags opened inside a directive block that was closed by @endif)
-            if ($forgottenClosingTags !== [] && $closingAdjust < 0 && preg_match('/^<\/([\w:.-]+)/', $trimmed, $closingTagMatch)) {
-                $closingTagName = strtolower($closingTagMatch[1]);
+            $closingTagName = $this->leadingClosingTag($trimmed);
+            if ($forgottenClosingTags !== [] && $closingAdjust < 0 && $closingTagName !== null) {
                 $forgottenIndex = array_search($closingTagName, $forgottenClosingTags);
                 if ($forgottenIndex !== false) {
                     $closingAdjust = 0;
                     array_splice($forgottenClosingTags, $forgottenIndex, 1);
                 }
+            }
+
+            // Nor does a tag that never added a level take one away
+            if ($closingTagName !== null && $closingAdjust < 0 && $this->closeInlineTag($inlineTags, $closingTagName, count($htmlTagStack))) {
+                $closingAdjust = 0;
             }
 
             $midblockAdjust = $this->isMidblockLine($trimmed) ? -1 : 0;
@@ -476,7 +521,11 @@ class IndentationFormatter
                 $writeLevel = max(0, $level - 1);
             }
 
-            $result[] = str_repeat($indent, $writeLevel + $braceDepth + $continuation).$trimmed;
+            $result[] = str_repeat($indent, max(0, $writeLevel + $braceDepth + $continuation + $directiveArrayOffset)).$trimmed;
+
+            if ($braceDepth <= $directiveArrayBraceDepth) {
+                $directiveArrayOffset = 0;
+            }
 
             // Undo midblock adjustment
             if ($midblockAdjust < 0) {
@@ -486,6 +535,11 @@ class IndentationFormatter
             // Increase brace depth after writing (account for leading close already applied)
             $remainingOpens = $openBraces - ($closeBraces - $leadingClose);
             if ($remainingOpens > 0) {
+                if ($this->opensArrayInDirectiveArguments($trimmed)) {
+                    $directiveArrayOffset = -1;
+                    $directiveArrayBraceDepth = $braceDepth;
+                }
+
                 $braceDepth += $remainingOpens;
             }
 
@@ -506,7 +560,7 @@ class IndentationFormatter
                     $inMultiLineTag = true;
                     if ($isDynamicTag) {
                         $multiLineTagIsVoid = false;
-                        $multiLineTagName = '';
+                        $multiLineTagName = self::DYNAMIC_TAG;
                     } else {
                         $tagName = strtolower($multiLineMatch[1]);
                         $baseTag = explode(':', $tagName)[0] ?: $tagName;
@@ -527,7 +581,7 @@ class IndentationFormatter
             }
 
             // Track HTML tag closes for the tag stack (closing tags at line start)
-            if ($closingAdjust < 0 && preg_match('/^<\/([\w:.-]+)/', $trimmed)) {
+            if ($closingAdjust < 0 && $closingTagName !== null) {
                 array_pop($htmlTagStack);
             }
 
@@ -538,14 +592,32 @@ class IndentationFormatter
             $openingAdjust = $this->countOpeningAdjustments($trimmed, $startsWithTag);
             $level = max(0, $level + $openingAdjust);
 
-            // Track HTML tag opens for the tag stack
-            if ($openingAdjust > 0 && preg_match_all('/<([\w:.-]+)/', $trimmed, $tagOpenMatches)) {
-                // Push net new tag opens (opens minus closes on the same line)
-                $netOpens = $openingAdjust;
-                for ($k = count($tagOpenMatches[1]) - 1; $k >= 0 && $netOpens > 0; $k--) {
-                    $htmlTagStack[] = strtolower($tagOpenMatches[1][$k]);
-                    $netOpens--;
+            $tags = $this->unmatchedTags($trimmed);
+
+            // A tag opened on an earlier line can also close at the end of this one,
+            // as in "last words of a paragraph.</p>"
+            if ($braceDepth === 0 && ! str_starts_with($trimmed, '@')) {
+                // One at the start of the line has been accounted for already
+                foreach (array_slice($tags['closes'], $closingTagName !== null ? 1 : 0) as $tagName) {
+                    $forgottenIndex = array_search($tagName, $forgottenClosingTags);
+
+                    if ($forgottenIndex !== false) {
+                        array_splice($forgottenClosingTags, $forgottenIndex, 1);
+                    } elseif (! $this->closeInlineTag($inlineTags, $tagName, count($htmlTagStack))
+                        && $htmlTagStack !== [] && self::closesTag($tagName, end($htmlTagStack))) {
+                        array_pop($htmlTagStack);
+                        $level = max(0, $level - 1);
+                    }
                 }
+            }
+
+            // Track HTML tag opens for the tag stack
+            if ($startsWithTag) {
+                array_push($htmlTagStack, ...$tags['opens']);
+            }
+
+            foreach ($startsWithTag ? $tags['inline'] : [...$tags['opens'], ...$tags['inline']] as $tagName) {
+                $inlineTags[] = ['name' => $tagName, 'depth' => count($htmlTagStack)];
             }
 
             // Track opening directive write level for stack-based alignment
@@ -596,59 +668,156 @@ class IndentationFormatter
             return $count;
         }
 
-        // Neutralize PHP operators containing `>` so they don't prematurely
-        // terminate attribute content in the tag regex (e.g. `=>` inside @class)
-        $searchLine = str_replace(['=>', '->', '>='], '  ', $line);
-        $searchLine = $this->maskExpressionAngles($searchLine);
+        return $count + count($this->unmatchedTags($line)['opens']);
+    }
 
-        // HTML/component opening tags (not self-closing, not void)
+    /**
+     * The tags a line opens without closing, and closes without opening.
+     *
+     * Opens that don't add a level, because text runs on after them, are listed as inline.
+     *
+     * @return array{opens: list<string>, inline: list<string>, closes: list<string>} Tag names, in the order they appear
+     */
+    private function unmatchedTags(string $line): array
+    {
+        if (! str_contains($line, '<')) {
+            return ['opens' => [], 'inline' => [], 'closes' => []];
+        }
+
+        // Expressions may hold anything, including tags in strings, and none of it
+        // is markup on this line. Dynamic tags keep a name of their own.
+        $line = (string) preg_replace('/<(\/?)\{\{.*?\}\}/', '<$1'.self::DYNAMIC_TAG, $line);
+        $line = (string) preg_replace_callback(
+            '/\{\{.*?\}\}|\{!!.*?!!\}/',
+            fn (array $match): string => str_repeat('x', strlen($match[0])),
+            $line,
+        );
+
+        // Neutralize PHP operators containing `>` so they don't prematurely
+        // terminate attribute content in the tag regex (e.g. `=>` inside @class).
+        // A `>=` right after a tag name is the tag's end followed by an equals sign.
+        $line = $this->maskExpressionAngles((string) preg_replace('/=>|->|(?<=\s)>=/', '  ', $line));
+
+        // HTML/component tags. Quoted attribute values are consumed as part of the
+        // opening tag, so a tag written inside one is never seen.
         // The attribute quantifiers are possessive. Each alternative starts with a
         // different character, so giving characters back can never produce a
-        // match — but without them a tag this pattern rejects, such as a
-        // self-closing one, has its attributes retried every possible way until
-        // PCRE's backtrack limit is hit and the whole line is abandoned.
-        preg_match_all('/<([\w:.-]+)(?:\s(?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+)?\s*(?<!\/)\s*>/s', $searchLine, $openTagMatches, PREG_SET_ORDER);
-        foreach ($openTagMatches as $match) {
-            $tagName = strtolower($match[1]);
+        // match — but without them a tag this pattern rejects has its attributes
+        // retried every possible way until PCRE's backtrack limit is hit and the
+        // whole line is abandoned.
+        preg_match_all(
+            '/<(\/?)([\w:.-]+)(?:\s(?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+)?\s*>/s',
+            $line,
+            $matches,
+            PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
+        );
+
+        $opens = [];
+        $closes = [];
+
+        foreach ($matches as $match) {
+            $tagName = strtolower($match[2][0]);
             $baseTag = explode(':', $tagName)[0] ?: $tagName;
 
             if (
                 in_array($tagName, self::VOID_ELEMENTS) || in_array($baseTag, self::VOID_ELEMENTS)
-                || in_array($tagName, self::NO_INDENT_ELEMENTS)
+                || in_array($tagName, self::NO_INDENT_ELEMENTS) || str_ends_with($match[0][0], '/>')
             ) {
                 continue;
             }
 
-            if (! str_ends_with($match[0], '/>')) {
-                // Skip inline elements and components that have text content immediately after them
-                $isInlineOrComponent = in_array($tagName, self::INLINE_ELEMENTS)
-                    || str_contains($tagName, '-') || str_contains($tagName, ':');
-                if ($isInlineOrComponent) {
-                    $posAfterTag = strpos($searchLine, $match[0]) + strlen($match[0]);
-                    $textAfterTag = substr($searchLine, $posAfterTag);
-                    $textBeforeNextTag = preg_match('/^([^<]*)/', $textAfterTag, $m) ? $m[1] : '';
-                    if (trim($textBeforeNextTag) !== '') {
-                        continue;
-                    }
+            if ($match[1][0] === '/') {
+                for ($i = count($opens) - 1; $i >= 0 && ! self::closesTag($tagName, $opens[$i]['name']); $i--);
+
+                if ($i >= 0) {
+                    array_splice($opens, $i);
+                } else {
+                    $closes[] = $tagName;
                 }
 
-                $count++;
+                continue;
             }
+
+            // Inline elements and components with text after them don't open a level
+            $isInlineOrComponent = in_array($tagName, self::INLINE_ELEMENTS)
+                || ($tagName !== self::DYNAMIC_TAG && str_contains($tagName, '-')) || str_contains($tagName, ':');
+            $following = substr($line, $match[0][1] + strlen($match[0][0]));
+
+            $opens[] = [
+                'name' => $tagName,
+                'indents' => ! $isInlineOrComponent || trim((string) preg_replace('/<[^>]*>/', '', $following)) === '',
+            ];
         }
 
-        // Dynamic opening tags like <{{ $var }}>
-        preg_match_all('/<\{\{.*?\}\}(?:\s(?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+)?\s*(?<!\/)\s*>/s', $searchLine, $dynamicOpenMatches, PREG_SET_ORDER);
-        foreach ($dynamicOpenMatches as $match) {
-            if (! str_ends_with($match[0], '/>')) {
-                $count++;
-            }
+        return [
+            'opens' => array_column(array_filter($opens, fn (array $open): bool => $open['indents']), 'name'),
+            'inline' => array_column(array_filter($opens, fn (array $open): bool => ! $open['indents']), 'name'),
+            'closes' => $closes,
+        ];
+    }
+
+    /**
+     * Whether a closing tag's name closes the given open tag. Blade ignores the
+     * name on a component's closing tag, so it is often shortened:
+     * <x-slot:title> is closed by </x-slot>, and <flux:icon.check> by </flux:icon>.
+     */
+    private static function closesTag(string $closing, string $open): bool
+    {
+        return $closing === $open
+            || str_starts_with($open, $closing.':')
+            || str_starts_with($open, $closing.'.');
+    }
+
+    /**
+     * Close the innermost open tag that added no level, if the closing tag is for it.
+     *
+     * @param  list<array{name: string, depth: int}>  $inlineTags
+     */
+    private function closeInlineTag(array &$inlineTags, string $closing, int $depth): bool
+    {
+        // Anything left over from inside an element that has since closed is gone
+        while ($inlineTags !== [] && end($inlineTags)['depth'] > $depth) {
+            array_pop($inlineTags);
         }
 
-        // Cancel out closing tags on the same line
-        preg_match_all('/<\/(?:[\w:.-]+|\{\{.*?\}\})\s*>/', $line, $closeTagMatches);
-        $count -= count($closeTagMatches[0]);
+        $last = end($inlineTags);
 
-        return max(0, $count);
+        if ($last === false || $last['depth'] !== $depth || ! self::closesTag($closing, $last['name'])) {
+            return false;
+        }
+
+        array_pop($inlineTags);
+
+        return true;
+    }
+
+    /** The name of the tag closed at the start of a line, if there is one */
+    private function leadingClosingTag(string $line): ?string
+    {
+        if (! preg_match('/^<\/([\w:.-]+|\{\{.*?\}\})\s*>/', $line, $match)) {
+            return null;
+        }
+
+        return str_starts_with($match[1], '{{') ? self::DYNAMIC_TAG : strtolower($match[1]);
+    }
+
+    /**
+     * Whether a block directive's arguments continue past this line inside an
+     * array or other bracket, as in `@foreach ([`.
+     */
+    private function opensArrayInDirectiveArguments(string $line): bool
+    {
+        if (! preg_match('/^(@\w+)\s*\(/', $line, $match)) {
+            return false;
+        }
+
+        if (! $this->isMidblockLine($line) && $this->countOpeningAdjustments($line, false) === 0) {
+            return false;
+        }
+
+        $line = $this->stripBladeDelimiters($line);
+
+        return $this->countChar($line, '(') > $this->countChar($line, ')');
     }
 
     private function countClosingAdjustments(string $line): int
@@ -837,9 +1006,9 @@ class IndentationFormatter
      */
     private function stripBladeDelimiters(string $line): string
     {
-        // The result is only used to count braces and brackets, and stripping
+        // The result is only used to count braces, brackets and parens, and stripping
         // never adds any, so a line without them needs no work.
-        if (strpbrk($line, '{}[]') === false) {
+        if (strpbrk($line, '{}[]()') === false) {
             return $line;
         }
 
